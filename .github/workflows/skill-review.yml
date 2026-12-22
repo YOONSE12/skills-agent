@@ -1,0 +1,131 @@
+name: Skill & Agent Review
+
+# main에 푸시되면, 바뀐 스킬(.claude/skills/)과 서브에이전트(.claude/agents/)를 Claude가 검토한다.
+# 결과는 실행 요약(Summary)과 해당 커밋의 댓글로 남는다. Critical 문제가 있으면 실행이 실패로 표시된다.
+#
+# 필요한 저장소 시크릿 (둘 중 하나):
+#   CLAUDE_CODE_OAUTH_TOKEN  Claude 구독 계정. 로컬에서 `claude setup-token` 으로 발급
+#   ANTHROPIC_API_KEY        Claude API 키
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".claude/skills/**"
+      - ".claude/agents/**"
+  workflow_dispatch: # 수동 실행: 전체 스킬·에이전트를 검토한다
+
+permissions:
+  contents: write # 커밋 댓글 작성에 필요. Claude 단계에는 이 토큰을 넘기지 않는다.
+
+concurrency:
+  group: skill-review-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 검토 대상 찾기
+        id: targets
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          # 한글 경로가 \354\230... 꼴로 나오지 않게 한다
+          git config core.quotepath false
+
+          # 첫 푸시·강제 푸시·수동 실행이면 비교할 이전 커밋이 없으므로 전체를 본다
+          if [ "$EVENT" = "push" ] && [ -n "${BEFORE:-}" ] \
+             && ! printf '%s' "$BEFORE" | grep -qE '^0+$' \
+             && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            scope="이번 푸시에서 바뀐 것"
+            git diff --name-only --diff-filter=ACMR "$BEFORE" "$AFTER" -- .claude/skills .claude/agents > changed.txt
+          else
+            scope="전체"
+            git ls-files -- .claude/skills .claude/agents > changed.txt
+          fi
+
+          # 파일 목록을 검토 단위로 묶는다: 스킬은 폴더 하나, 에이전트는 파일 하나
+          {
+            grep -oE '^\.claude/skills/[^/]+' changed.txt | sort -u | sed 's/^/- 스킬: /' || true
+            grep -E '^\.claude/agents/.+\.md$' changed.txt | sort -u | sed 's/^/- 서브에이전트: /' || true
+          } > targets.txt
+
+          count=$(wc -l < targets.txt | tr -d ' ')
+          echo "count=$count" >> "$GITHUB_OUTPUT"
+          echo "검토 범위: $scope ($count 개)"
+          cat targets.txt
+
+          {
+            cat .github/skill-review-prompt.md
+            printf '\n## 검토 대상 (%s)\n\n' "$scope"
+            cat targets.txt
+            printf '\n## 바뀐 파일\n\n'
+            sed 's/^/- /' changed.txt
+          } > "$RUNNER_TEMP/prompt.md"
+
+      - name: Claude Code 설치
+        if: steps.targets.outputs.count != '0'
+        run: npm install -g @anthropic-ai/claude-code
+
+      - name: Claude로 검토
+        if: steps.targets.outputs.count != '0'
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          # 비어 있는 시크릿은 변수째 지운다 (빈 값이 있으면 다른 쪽 인증을 가릴 수 있다)
+          [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
+          if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::error::저장소 시크릿 CLAUDE_CODE_OAUTH_TOKEN 또는 ANTHROPIC_API_KEY 가 필요합니다."
+            exit 1
+          fi
+
+          # 읽기 도구만 허용한다. 검토 결과는 표준 출력(마지막 응답)으로 받는다.
+          claude -p --allowedTools "Read" "Grep" "Glob" \
+            < "$RUNNER_TEMP/prompt.md" > "$RUNNER_TEMP/review.md"
+
+          if [ ! -s "$RUNNER_TEMP/review.md" ]; then
+            echo "::error::검토 결과가 비어 있습니다."
+            exit 1
+          fi
+
+      - name: 결과 게시
+        if: steps.targets.outputs.count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          review="$RUNNER_TEMP/review.md"
+          cat "$review" >> "$GITHUB_STEP_SUMMARY"
+
+          # 커밋 댓글 본문 한도(65,536자)에 여유를 둔다
+          head -c 60000 "$review" > "$RUNNER_TEMP/comment.md"
+          gh api "repos/$REPO/commits/$SHA/comments" -F body=@"$RUNNER_TEMP/comment.md" --jq .html_url \
+            || echo "::warning::커밋 댓글을 남기지 못했습니다. 결과는 실행 요약에서 볼 수 있습니다."
+
+          # 검토 결과 마지막의 "CRITICAL_COUNT: N" 줄로 성공/실패를 정한다
+          critical=$(grep -oE 'CRITICAL_COUNT:[[:space:]]*[0-9]+' "$review" | tail -1 | grep -oE '[0-9]+$' || true)
+          if [ -z "$critical" ]; then
+            echo "::warning::검토 결과에서 CRITICAL_COUNT 줄을 찾지 못했습니다."
+          elif [ "$critical" -gt 0 ]; then
+            echo "::error::Critical 문제 ${critical}건이 발견됐습니다."
+            exit 1
+          fi
+
+      - name: 검토 대상 없음
+        if: steps.targets.outputs.count == '0'
+        run: echo "바뀐 스킬·서브에이전트가 없어 검토를 건너뜁니다." >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,12 @@
+# 비밀값
+.env
+.env.*
+
+# 스킬이 만들어 내는 산출물 (매일 생성되는 보고서와 전송 표시)
+reports/
+
+# 로컬 설정과 부산물
+.claude/settings.local.json
+__pycache__/
+*.pyc
+.DS_Store
