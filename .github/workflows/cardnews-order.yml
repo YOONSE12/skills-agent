@@ -1,0 +1,192 @@
+name: Cardnews Order
+
+# "카드뉴스 주문" 양식으로 이슈를 열면 cardnew 스킬을 실행해 카드뉴스 8장을 만들고,
+# 이미지를 그 이슈에 댓글로 올린다.
+# - 제목이 "[카드뉴스]"로 시작하거나 cardnews 라벨이 붙은 "새 이슈"에만 반응한다.
+# - 저장소 소유자·멤버·협업자의 이슈만 처리한다.
+# - 결과물(PNG, 조사 자료, 팩트체크 기록)은 cardnews-output 브랜치의 issue-<번호>/ 폴더에 커밋한다.
+#   이슈 댓글에는 API로 이미지를 직접 올릴 수 없어서, 커밋한 파일의 주소를 댓글에 넣는다.
+#   main 브랜치는 건드리지 않는다.
+#
+# 필요한 저장소 시크릿 (둘 중 하나): CLAUDE_CODE_OAUTH_TOKEN 또는 ANTHROPIC_API_KEY
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  contents: write
+  issues: write
+
+# 결과를 같은 브랜치에 커밋하므로 한 번에 하나씩 처리한다. 뒤에 온 주문은 기다린다.
+concurrency:
+  group: cardnews-order
+  cancel-in-progress: false
+
+jobs:
+  make:
+    if: >-
+      (startsWith(github.event.issue.title, '[카드뉴스]')
+       || contains(github.event.issue.labels.*.name, 'cardnews'))
+      && github.event.issue.user.type != 'Bot'
+      && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.issue.author_association)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TZ: Asia/Seoul
+      LC_ALL: C.UTF-8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Claude가 웹 문서를 읽는 동안 저장소 쓰기 토큰이 디스크에 남아 있지 않게 한다.
+          persist-credentials: false
+
+      - name: 주제 읽기와 접수 알림
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          # 주문 양식의 "### 주제" 아래 첫 줄을 주제로 쓴다. 없으면 제목에서 "[카드뉴스]"를 뗀 나머지를 쓴다.
+          topic=$(printf '%s\n' "${ISSUE_BODY:-}" | tr -d '\r' \
+            | awk '/^### /{f = ($0 ~ /^### 주제[[:space:]]*$/); next} f && NF {print; exit}')
+          if [ -z "$topic" ] || [ "$topic" = "_No response_" ]; then
+            topic=${TITLE#\[카드뉴스\]}
+          fi
+          # 한 줄, 200자 이내로 다듬는다.
+          topic=$(printf '%s' "$topic" | tr '\n\t' '  ' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | cut -c1-200)
+          if [ -z "$topic" ]; then
+            gh api "repos/$REPO/issues/$NUMBER/comments" --silent \
+              -f body="주제를 찾지 못했습니다. \"카드뉴스 주문\" 양식의 **주제** 칸을 채워 새 이슈를 열어 주세요."
+            echo "::error::주제가 비어 있습니다."
+            exit 1
+          fi
+          printf '%s' "$topic" > "$RUNNER_TEMP/topic.txt"
+          echo "주제: $topic"
+
+          gh api "repos/$REPO/issues/$NUMBER/reactions" -f content=eyes --silent || true
+          gh api "repos/$REPO/issues/$NUMBER/comments" --silent \
+            -f body="주문을 받았습니다. **${topic}** 주제로 카드뉴스를 만들고 있습니다. 10분쯤 걸립니다. ([진행 상황]($RUN_URL))" || true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 한글 폰트와 Claude Code 설치
+        run: |
+          set -euo pipefail
+          # 실행 환경에는 한글 폰트가 없다. 없으면 카드의 글자가 네모로 찍힌다.
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-cjk
+          fc-list | grep -qi "Noto Sans CJK" || { echo "::error::한글 폰트 설치를 확인하지 못했습니다."; exit 1; }
+          command -v google-chrome >/dev/null || { echo "::error::Chrome이 없습니다."; exit 1; }
+          npm install -g @anthropic-ai/claude-code
+
+      - name: 카드뉴스 만들기
+        env:
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || unset CLAUDE_CODE_OAUTH_TOKEN
+          [ -n "${ANTHROPIC_API_KEY:-}" ] || unset ANTHROPIC_API_KEY
+          if [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}${ANTHROPIC_API_KEY:-}" ]; then
+            echo "::error::저장소 시크릿 CLAUDE_CODE_OAUTH_TOKEN 또는 ANTHROPIC_API_KEY 가 필요합니다."
+            exit 1
+          fi
+          topic=$(cat "$RUNNER_TEMP/topic.txt")
+          # Bash는 렌더 스크립트와 폴더 준비에 필요한 명령만 허용한다.
+          claude -p "/cardnew $topic" \
+            --allowedTools "Agent" "Task" "WebSearch" "WebFetch" "Read" "Write" "Edit" "Glob" "Grep" \
+              "Bash(node .claude/skills/cardnew/scripts/render.mjs:*)" \
+              "Bash(node \".claude/skills/cardnew/scripts/render.mjs\":*)" \
+              "Bash(date:*)" "Bash(mkdir:*)" "Bash(ls:*)" \
+            > "$RUNNER_TEMP/result.md"
+          cat "$RUNNER_TEMP/result.md" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 결과물 확인
+        id: out
+        run: |
+          set -euo pipefail
+          # 방금 만들어진(가장 최근에 바뀐) 작업 폴더를 찾는다.
+          dir=$(ls -dt 카드뉴스/*/ 2>/dev/null | head -1 || true)
+          dir=${dir%/}
+          [ -n "$dir" ] || { echo "::error::카드뉴스 폴더가 만들어지지 않았습니다."; exit 1; }
+          for i in 01 02 03 04 05 06 07 08; do
+            [ -s "$dir/$i.png" ] || { echo "::error::$dir/$i.png 가 없습니다."; exit 1; }
+          done
+          echo "결과 폴더: $dir"
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cardnews-issue-${{ github.event.issue.number }}
+          path: ${{ steps.out.outputs.dir }}
+
+      - name: 결과 커밋과 댓글
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          SRC: ${{ steps.out.outputs.dir }}
+          SERVER: ${{ github.server_url }}
+        run: |
+          set -euo pipefail
+          src="$GITHUB_WORKSPACE/$SRC"
+          out="$RUNNER_TEMP/out"
+          branch=cardnews-output
+          folder="issue-$NUMBER"   # 주소에 한글이 들어가지 않게 이슈 번호로 폴더를 만든다
+
+          mkdir -p "$out" && cd "$out"
+          git init -q
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          if git fetch -q --depth=1 origin "$branch" 2>/dev/null; then
+            git checkout -q -b "$branch" FETCH_HEAD
+          else
+            git checkout -q --orphan "$branch"
+          fi
+          rm -rf "$folder" && mkdir -p "$folder"
+          cp -R "$src"/. "$folder"/
+          git add "$folder"
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -q -m "Add cardnews for issue #$NUMBER"
+          git push -q origin "$branch"
+          sha=$(git rev-parse HEAD)
+
+          base="$SERVER/$REPO/blob/$sha/$folder"
+          message=$(jq -r '.message // empty' "$folder/cards.json")
+          {
+            echo "카드뉴스가 완성됐습니다."
+            echo
+            [ -z "$message" ] || { echo "**핵심 메시지:** $message"; echo; }
+            for i in 01 02 03 04 05 06 07 08; do
+              echo "<img src=\"$base/$i.png?raw=true\" width=\"360\" alt=\"카드 $i\">"
+            done
+            echo
+            echo "- 원본 파일: [$folder]($SERVER/$REPO/tree/$sha/$folder)"
+            [ ! -f "$folder/research.md" ]  || echo "- 조사 자료: [research.md]($base/research.md)"
+            [ ! -f "$folder/factcheck.md" ] || echo "- 팩트체크 기록: [factcheck.md]($base/factcheck.md)"
+            echo
+            echo "<details><summary>제작 보고</summary>"
+            echo
+            head -c 20000 "$RUNNER_TEMP/result.md"
+            echo
+            echo "</details>"
+          } > "$RUNNER_TEMP/comment.md"
+          gh api "repos/$REPO/issues/$NUMBER/comments" -F body=@"$RUNNER_TEMP/comment.md" --jq .html_url
+
+      - name: 실패 알림
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh api "repos/$REPO/issues/$NUMBER/comments" \
+            -f body="카드뉴스를 만들지 못했습니다. 실행 기록: $RUN_URL" --silent || true

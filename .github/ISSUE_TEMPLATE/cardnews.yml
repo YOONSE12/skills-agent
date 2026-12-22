@@ -1,0 +1,18 @@
+name: 카드뉴스 주문
+description: 주제를 적어 이슈를 열면 카드뉴스 8장을 만들어 이 이슈에 댓글로 올립니다.
+title: "[카드뉴스] "
+labels: ["cardnews"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        이슈를 열면 자동으로 제작이 시작됩니다. 자료조사와 팩트체크를 거치므로 10분쯤 걸립니다.
+        저장소 소유자와 협업자의 주문만 처리합니다. 제목의 `[카드뉴스]`는 지우지 마세요.
+  - type: input
+    id: topic
+    attributes:
+      label: 주제
+      description: 카드뉴스로 만들 주제를 한 줄로 적습니다. 구체적일수록 좋습니다.
+      placeholder: "예: 패스키가 비밀번호를 대체하는 이유"
+    validations:
+      required: true
