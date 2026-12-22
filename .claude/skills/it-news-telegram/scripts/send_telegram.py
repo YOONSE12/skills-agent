@@ -3,16 +3,23 @@
 
 사용법:
   send_telegram.py <report.md>            보고서 전송
-  send_telegram.py <report.md> --from N   N번째 메시지부터 전송 (중간 실패 후 이어 보내기)
+  send_telegram.py <report.md> --force    이미 보낸 보고서를 처음부터 다시 전송
+  send_telegram.py <report.md> --from N   N번째 메시지부터 전송
   send_telegram.py --check                토큰/챗 ID 설정 확인 (전송 없음)
   send_telegram.py --get-chat-id          봇에게 온 최근 메시지에서 chat id 찾기
 
 설정값 TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID 를 다음 순서로 찾는다:
   1) 환경변수  2) 현재 폴더의 .env  3) ~/.config/it-news-telegram/.env
 
-종료 코드: 0 성공 / 1 API·네트워크 오류 / 2 사용법·파일 오류 / 3 설정 없음
+전송 기록: 보고서 옆에 `.sent-<파일명>` 을 남긴다. 같은 내용의 보고서는 두 번 보내지 않고,
+중간에 실패했으면 같은 명령을 다시 실행할 때 실패한 메시지부터 이어 보낸다.
+보고서 내용이 바뀌면 새 보고서로 보고 처음부터 보낸다.
+
+종료 코드: 0 성공(또는 이미 보냄) / 1 API·네트워크 오류 / 2 사용법·파일 오류 / 3 설정 없음·형식 오류
 """
+import hashlib
 import html
+import http.client
 import json
 import os
 import re
@@ -37,7 +44,8 @@ def load_config():
                     line = line[len("export "):].lstrip()
                 if line and not line.startswith("#") and "=" in line:
                     k, v = line.split("=", 1)
-                    cfg[k.strip()] = v.strip().strip("'\"")
+                    v = re.sub(r"\s+#.*$", "", v.strip())  # 줄 끝 주석 제거
+                    cfg[k.strip()] = v.strip("'\"")
     for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
         if os.environ.get(k):
             cfg[k] = os.environ[k]
@@ -49,6 +57,7 @@ def api(token, method, params=None):
 
     429(요청 과다)만 자동으로 다시 시도한다. 이 경우는 메시지가 전달되지 않은 것이 확실하다.
     타임아웃은 전달 여부를 알 수 없어 다시 보내면 중복될 수 있으므로 여기서 재시도하지 않는다.
+    요청 주소에 토큰이 들어 있으므로, 오류 문구에 토큰이 섞이면 가린다.
     """
     url = f"https://api.telegram.org/bot{token}/{method}"
     data = urllib.parse.urlencode(params).encode() if params else None
@@ -66,8 +75,10 @@ def api(token, method, params=None):
                 time.sleep(min(int(wait), 60) + 1)
                 continue
             return body
-        except (OSError, ValueError) as e:  # URLError, 타임아웃, 연결 끊김, JSON이 아닌 응답
-            return {"ok": False, "description": f"네트워크 오류: {getattr(e, 'reason', None) or e!r}"}
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            # URLError, 타임아웃, 연결 끊김, JSON이 아닌 응답, 잘못된 주소
+            msg = str(getattr(e, "reason", None) or repr(e)).replace(token, "***")
+            return {"ok": False, "description": f"네트워크 오류: {msg}"}
     return {"ok": False, "description": "요청 과다(429)로 전송하지 못했습니다"}
 
 
@@ -138,6 +149,22 @@ def mask(chat_id):
     return "…" + s[-4:] if len(s) > 4 else s
 
 
+def load_state(state_path, digest):
+    """이 보고서 내용(digest)에 대한 전송 기록. 내용이 바뀌었거나 기록이 없으면 빈 dict."""
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return state if isinstance(state, dict) and state.get("sha") == digest else {}
+
+
+def save_state(state_path, state):
+    try:
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+    except OSError as e:
+        print(f"경고: 전송 기록을 저장하지 못했습니다 ({e}). 다시 실행하면 중복 전송될 수 있습니다.", file=sys.stderr)
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
@@ -147,6 +174,11 @@ def main():
     token, chat_id = load_config()
     if not token:
         print("오류: TELEGRAM_BOT_TOKEN 이 설정되지 않았습니다.", file=sys.stderr)
+        return 3
+    if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token):
+        # 값을 그대로 주소에 넣으면 오류 문구에 토큰이 드러날 수 있으므로 호출 전에 막는다
+        print("오류: TELEGRAM_BOT_TOKEN 형식이 올바르지 않습니다 (숫자:문자열 꼴이어야 함). "
+              "설정 파일의 해당 줄에 공백이나 다른 글자가 섞였는지 확인하세요.", file=sys.stderr)
         return 3
 
     if args[0] == "--get-chat-id":
@@ -169,6 +201,9 @@ def main():
     if not chat_id:
         print("오류: TELEGRAM_CHAT_ID 가 설정되지 않았습니다.", file=sys.stderr)
         return 3
+    if not re.fullmatch(r"-?\d+|@\w+", chat_id):
+        print("오류: TELEGRAM_CHAT_ID 형식이 올바르지 않습니다 (숫자 또는 @채널이름).", file=sys.stderr)
+        return 3
 
     if args[0] == "--check":
         r = api(token, "getMe")
@@ -182,12 +217,18 @@ def main():
         print(f"OK: 봇 @{r['result'].get('username')}, chat_id {mask(chat_id)}")
         return 0
 
-    start = 1
-    if len(args) == 3 and args[1] == "--from" and args[2].isdigit() and int(args[2]) >= 1:
-        start = int(args[2])
-    elif len(args) != 1 or args[0].startswith("--"):
+    if args[0].startswith("--"):
         print(__doc__, file=sys.stderr)
         return 2
+    start, force, rest = None, False, args[1:]
+    while rest:
+        if rest[0] == "--force":
+            force, rest = True, rest[1:]
+        elif rest[0] == "--from" and len(rest) > 1 and rest[1].isdigit() and int(rest[1]) >= 1:
+            start, rest = int(rest[1]), rest[2:]
+        else:
+            print(__doc__, file=sys.stderr)
+            return 2
 
     path = Path(args[0])
     if not path.is_file():
@@ -199,8 +240,22 @@ def main():
         return 2
 
     parts = chunks(md_to_html(md))
+    digest = hashlib.sha256(md.encode("utf-8")).hexdigest()
+    state_path = path.parent / f".sent-{path.name}"
+    state = load_state(state_path, digest)
+
+    if start is None:
+        if force:
+            start = 1
+        elif state.get("done"):
+            print("이미 전송한 보고서입니다. 다시 보내려면 --force 를 붙이세요.")
+            return 0
+        else:
+            start = int(state.get("next", 1))
+            if start > 1:
+                print(f"지난번에 {start - 1}개까지 전송됐습니다. {start}번째 메시지부터 이어 보냅니다.")
     if start > len(parts):
-        print(f"오류: --from {start} 이 메시지 개수({len(parts)})보다 큽니다.", file=sys.stderr)
+        print(f"오류: 시작 번호 {start} 이 메시지 개수({len(parts)})보다 큽니다.", file=sys.stderr)
         return 2
 
     base = {"chat_id": chat_id, "disable_web_page_preview": "true"}
@@ -217,9 +272,12 @@ def main():
             degraded += 1
         if not r.get("ok"):
             print(f"오류: {i}/{len(parts)}번째 메시지 전송 실패: {r.get('description')}", file=sys.stderr)
+            save_state(state_path, {"sha": digest, "next": i})
             if i > 1:
-                print(f"앞의 {i - 1}개는 이미 전송됐습니다. 이어 보내려면: {path} --from {i}", file=sys.stderr)
+                print(f"앞의 {i - 1}개는 이미 전송됐습니다. 같은 명령을 다시 실행하면 {i}번째부터 이어 보냅니다.",
+                      file=sys.stderr)
             return 1
+    save_state(state_path, {"sha": digest, "done": True})
     sent = len(parts) - start + 1
     note = f" (그중 {degraded}개는 서식 없이 전송됨)" if degraded else ""
     print(f"전송 완료: 메시지 {sent}개, {len(md)}자{note}")
