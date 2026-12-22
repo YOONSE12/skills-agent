@@ -8,8 +8,7 @@ name: Claude Mention
 # 필요한 저장소 시크릿 (둘 중 하나): CLAUDE_CODE_OAUTH_TOKEN 또는 ANTHROPIC_API_KEY
 
 on:
-  commit_comment:
-    types: [created]
+  commit_comment: # 활동 유형(types)을 지정할 수 없는 이벤트다. 새 댓글이 달릴 때만 발생한다.
 
 permissions:
   contents: write # 커밋 댓글 작성에 필요. Claude 단계에는 이 토큰을 넘기지 않는다.
